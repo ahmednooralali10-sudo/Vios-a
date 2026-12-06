@@ -18,7 +18,7 @@ from datetime import datetime
 
 import httpx
 import aiohttp
-from flask import Flask, request, jsonify
+from flask import Flask, jsonify
 from google_play_scraper import app as play_scraper
 from protobuf_decoder.protobuf_decoder import Parser
 from Crypto.Cipher import AES
@@ -32,6 +32,8 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger("jagwar")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 AES_KEY = b"Yg&tc%DEuh6%Zc^8"
 AES_IV = b"6oyZDr22E3ychjM%"
@@ -61,21 +63,31 @@ _CACHE_DIR = os.environ.get("VOICE_CACHE_DIR", os.path.join(tempfile.gettempdir(
 os.makedirs(_CACHE_DIR, exist_ok=True)
 
 
+def _to_valid_bytes(val, fallback: bytes, expected_len: int = 16) -> bytes:
+    if isinstance(val, (bytes, bytearray)):
+        b = bytes(val)
+        return b if len(b) == expected_len else fallback
+    if isinstance(val, str):
+        s = val.strip()
+        if re.fullmatch(r"[0-9a-fA-F]+", s) and len(s) == expected_len * 2:
+            try:
+                return bytes.fromhex(s)
+            except Exception:
+                return fallback
+    return fallback
+
+
 def HELLXenc_packet(payload, key, iv):
     raw = bytes.fromhex(payload) if isinstance(payload, str) else bytes(payload)
-    if isinstance(key, str):
-        key = bytes.fromhex(key)
-    if isinstance(iv, str):
-        iv = bytes.fromhex(iv)
+    key = _to_valid_bytes(key, AES_KEY, 16)
+    iv = _to_valid_bytes(iv, AES_IV, 16)
     return AES.new(key, AES.MODE_CBC, iv).encrypt(pad(raw, 16)).hex()
 
 
 def HELLXdec_packet(payload, key, iv):
     raw = bytes.fromhex(payload) if isinstance(payload, str) else bytes(payload)
-    if isinstance(key, str):
-        key = bytes.fromhex(key)
-    if isinstance(iv, str):
-        iv = bytes.fromhex(iv)
+    key = _to_valid_bytes(key, AES_KEY, 16)
+    iv = _to_valid_bytes(iv, AES_IV, 16)
     return unpad(AES.new(key, AES.MODE_CBC, iv).decrypt(raw), 16).hex()
 
 
@@ -254,7 +266,9 @@ async def HELLXbuild_chat_message(uid, owner_uid, message, timestamp, key, iv, n
 
 
 async def EnC_PacKeT(HeX, K, V):
-    return AES.new(K, AES.MODE_CBC, V).encrypt(pad(bytes.fromhex(HeX), 16)).hex()
+    return AES.new(_to_valid_bytes(K, AES_KEY, 16), AES.MODE_CBC, _to_valid_bytes(V, AES_IV, 16)).encrypt(
+        pad(bytes.fromhex(HeX), 16)
+    ).hex()
 
 
 async def EnC_Vr(N):
@@ -315,7 +329,9 @@ async def ExiT(idT, K, V):
 
 
 def build_ob55_online_auth(account_uid, token, kts, key, iv):
-    enc_token = AES.new(key, AES.MODE_CBC, iv).encrypt(pad(token.encode("utf-8"), 16))
+    k = _to_valid_bytes(key, AES_KEY, 16)
+    v = _to_valid_bytes(iv, AES_IV, 16)
+    enc_token = AES.new(k, AES.MODE_CBC, v).encrypt(pad(token.encode("utf-8"), 16))
     return (
         bytes.fromhex("830c")
         + int(account_uid).to_bytes(8, "big")
@@ -894,7 +910,6 @@ class VoicePlayer:
                     timeout=aiohttp.ClientTimeout(total=8),
                 ) as _resp:
                     _rbody = await _resp.read()
-                    HELLXlog("VOICE", f"SDK verify HTTPS: status={_resp.status} len={len(_rbody)}")
                     if _resp.status == 200 and len(_rbody) > 4:
                         _parse_sdk_response(_rbody)
         except Exception as e:
@@ -1303,16 +1318,19 @@ def _pb_field(f, v):
 
 
 async def aes_encrypt(payload, key, iv):
-    return AES.new(key, AES.MODE_CBC, iv).encrypt(pad(payload, AES.block_size))
+    return AES.new(
+        _to_valid_bytes(key, AES_KEY, 16),
+        AES.MODE_CBC,
+        _to_valid_bytes(iv, AES_IV, 16),
+    ).encrypt(pad(payload, AES.block_size))
 
 
 def get_proto_field(d, key, default=None):
     if not d or not isinstance(d, dict):
         return default
-    if key in d:
-        return d[key].get("data", default)
-    if str(key) in d:
-        return d[str(key)].get("data", default)
+    item = d.get(key) if key in d else d.get(str(key))
+    if isinstance(item, dict):
+        return item.get("data", default)
     return default
 
 
@@ -1339,14 +1357,14 @@ async def get_playstore_version():
         res = await loop.run_in_executor(
             None, lambda: play_scraper("com.dts.freefireth", lang="hi", country="id")
         )
-        return res.get("version", "1.134.21")
+        return res.get("version", "1.132.21")
     except Exception:
-        return "1.134.21"
+        return "1.132.21"
 
 
-async def version_config(client_http, region="IND"):
+async def version_config(client_http, region="ME"):
     app_version = await get_playstore_version()
-    lang = REGION_LANG.get(region, "hi")
+    lang = REGION_LANG.get(region, "ar")
     api_url = (
         f"https://version.ggwhitehawk.com/live/ver.php?version={app_version}"
         f"&lang={lang}&device=android&channel=android&appstore=googleplay"
@@ -1355,9 +1373,13 @@ async def version_config(client_http, region="IND"):
     try:
         res = await client_http.get(api_url)
         data = res.json()
-        return (data.get("latest_release_version"), data.get("remote_version"), data.get("server_url"))
+        return (
+            data.get("latest_release_version") or "OB55",
+            data.get("remote_version") or app_version,
+            data.get("server_url") or "https://loginbp.ppmainecoonghj.com",
+        )
     except Exception:
-        return None
+        return ("OB55", app_version, "https://loginbp.ppmainecoonghj.com")
 
 
 async def get_access_token(client_http, uid, password):
@@ -1377,20 +1399,25 @@ async def get_access_token(client_http, uid, password):
         "client_secret": "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3",
         "client_id": "100067",
     }
-    for _ in range(3):
+    for attempt in range(5):
         try:
             r = await client_http.post(url, headers=hdrs, data=data)
             if r.status_code == 200:
                 rd = r.json()
-                return rd.get("open_id"), rd.get("access_token"), rd.get("platform", 4)
+                if rd.get("open_id") and rd.get("access_token"):
+                    return rd.get("open_id"), rd.get("access_token"), rd.get("platform", 4)
+            if r.status_code == 429:
+                wait_s = min(8.0, 1.5 * (attempt + 1)) + random.uniform(0.2, 0.8)
+                await asyncio.sleep(wait_s)
+                continue
         except Exception:
             pass
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.8)
     return None
 
 
 async def build_majorlogin_payload(
-    open_id, access_token, platform, client_version="1.134.21", region="ME", field_29=None
+    open_id, access_token, platform, client_version="1.132.21", region="ME", field_29=None
 ):
     try:
         reg = (region or "ME").upper()
@@ -1398,7 +1425,7 @@ async def build_majorlogin_payload(
         proto.event_time = str(datetime.now())[:-7]
         proto.game_name = "free fire"
         proto.platform_id = 1
-        proto.client_version = str(client_version or "1.134.21")
+        proto.client_version = str(client_version or "1.132.21")
         proto.client_version_code = "2019121269"
         proto.system_software = "Android OS 13 / API-33 (TP1A.220624.014/eng.compil.20241021.212130)"
         proto.system_hardware = "Handheld"
@@ -1494,20 +1521,13 @@ async def send_majorlogin(client_http, data, release_version, server_url):
                         break
                 except Exception:
                     pass
-        parsed = Parser().parse(response.content.hex())
-        dict_res = await parse_results(parsed)
-        key_val = get_proto_field(dict_res, 22) or res_proto.key or AES_KEY
-        iv_val = get_proto_field(dict_res, 23) or res_proto.iv or AES_IV
-        if isinstance(key_val, str):
-            try:
-                key_val = bytes.fromhex(key_val)
-            except Exception:
-                pass
-        if isinstance(iv_val, str):
-            try:
-                iv_val = bytes.fromhex(iv_val)
-            except Exception:
-                pass
+        try:
+            parsed = Parser().parse(response.content.hex())
+            dict_res = await parse_results(parsed)
+        except Exception:
+            dict_res = {}
+        key_val = _to_valid_bytes(get_proto_field(dict_res, 22), _to_valid_bytes(res_proto.key, AES_KEY, 16), 16)
+        iv_val = _to_valid_bytes(get_proto_field(dict_res, 23), _to_valid_bytes(res_proto.iv, AES_IV, 16), 16)
         res_proto.key = key_val
         res_proto.iv = iv_val
         if not res_proto.url:
@@ -1532,8 +1552,11 @@ async def send_getlogin(client_http, data, base_url, token, release_version):
             res_proto.ParseFromString(response.content)
         except Exception:
             pass
-        parsed = Parser().parse(response.content.hex())
-        dict_res = await parse_results(parsed)
+        try:
+            parsed = Parser().parse(response.content.hex())
+            dict_res = await parse_results(parsed)
+        except Exception:
+            dict_res = {}
         return res_proto, dict_res
     except Exception as e:
         log.error(f"GetLoginData error: {e}")
@@ -1541,7 +1564,7 @@ async def send_getlogin(client_http, data, base_url, token, release_version):
 
 
 async def do_login(uid, password, region_pref="ME"):
-    async with httpx.AsyncClient(verify=False, timeout=15.0) as client_http:
+    async with httpx.AsyncClient(verify=False, timeout=20.0) as client_http:
         vc = await version_config(client_http, region_pref)
         if not vc:
             log.error("version_config failed")
@@ -1573,8 +1596,8 @@ async def do_login(uid, password, region_pref="ME"):
             "bot_uid": str(major_res.account_uid),
             "token": major_res.token,
             "region": major_res.region or region_pref,
-            "key": major_res.key or AES_KEY,
-            "iv": major_res.iv or AES_IV,
+            "key": _to_valid_bytes(major_res.key, AES_KEY, 16),
+            "iv": _to_valid_bytes(major_res.iv, AES_IV, 16),
             "timestamp": major_res.timestamp or int(time.time()),
             "online_ip": online_ip,
             "online_port": online_port,
@@ -1642,7 +1665,8 @@ class SquadBot:
         self.login = login
         self.uid = int(login["bot_uid"])
         self.token = login["token"]
-        self.key, self.iv = login["key"], login["iv"]
+        self.key = _to_valid_bytes(login["key"], AES_KEY, 16)
+        self.iv = _to_valid_bytes(login["iv"], AES_IV, 16)
         self.ts = int(login["timestamp"])
         self.region = login.get("region") or "ME"
         self.name = login.get("account_name") or "Bot"
@@ -1960,6 +1984,9 @@ class AsyncLoop:
     def run(self, coro):
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result()
 
+    def submit(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+
 
 async_loop = AsyncLoop()
 
@@ -1981,23 +2008,25 @@ class AccountPool:
             return
         with open(ACCS_FILE, "r", encoding="utf-8") as f:
             lines = [l.strip() for l in f if ":" in l]
-        print(f"LOADED {len(lines)} ACCOUNTS FROM {os.path.basename(ACCS_FILE)}")
+        print(f"LOADED {len(lines)} ACCOUNTS FROM {os.path.basename(ACCS_FILE)}", flush=True)
         for line in lines:
             uid, password = line.split(":", 1)
             uid, password = uid.strip(), password.strip()
             try:
                 login = await asyncio.to_thread(self._sync_login, uid, password)
                 if not login:
+                    await asyncio.sleep(1.2)
                     continue
                 bot = SquadBot(login)
                 await bot.connect()
                 bot.persistent = True
                 async with self.lock:
                     self.accounts.append(bot)
-                print(f"ACCOUNT {uid} CONNECTED SUCCESFULLY .")
-                await asyncio.sleep(0.3)
+                print(f"ACCOUNT {uid} CONNECTED SUCCESFULLY .", flush=True)
+                await asyncio.sleep(1.2)
             except Exception as e:
                 log.error(f"account {uid} error: {e}")
+                await asyncio.sleep(1.2)
         self.loading = False
         self.loaded = True
 
@@ -2020,7 +2049,7 @@ class AccountPool:
             self.current_index = (self.current_index + 1) % len(self.accounts)
             return bot
 
-    async def wait_for_account(self, timeout=20):
+    async def wait_for_account(self, timeout=25):
         deadline = asyncio.get_event_loop().time() + timeout
         while asyncio.get_event_loop().time() < deadline:
             bot = await self.get_next_bot()
@@ -2048,7 +2077,7 @@ async def run_join(team_code):
     if not joined:
         return False
     await asyncio.sleep(2)
-    print(f"SUCCESS JOINED TO {team_code}")
+    print(f"SUCCESS JOINED TO {team_code}", flush=True)
     return True
 
 
@@ -2057,7 +2086,13 @@ app = Flask(__name__)
 
 @app.route("/", methods=["GET"])
 def health():
-    return jsonify({"status": True, "DEV": DEV_NAME, "connected_bots": len(account_pool.accounts)}), 200
+    return jsonify({
+        "status": True,
+        "DEV": DEV_NAME,
+        "loading": account_pool.loading,
+        "loaded": account_pool.loaded,
+        "connected_bots": len(account_pool.accounts),
+    }), 200
 
 
 @app.route("/join", methods=["GET", "POST"])
@@ -2080,6 +2115,6 @@ def join():
 
 
 if __name__ == "__main__":
-    async_loop.run(account_pool.load_and_connect())
-    port = int(os.environ.get("PORT", 8000))
+    async_loop.submit(account_pool.load_and_connect())
+    port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port, threaded=True)
